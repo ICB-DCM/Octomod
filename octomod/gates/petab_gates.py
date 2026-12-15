@@ -25,26 +25,18 @@ def noise_band(tables, obs_id, cond_id, times, values=None, z: float = 1.0):
     """Per-point `z * sigma` over `times`, for a band a plot adds to a curve.
 
     Per point because a proportional sigma widens with the signal and an
-    additive+proportional one has no single value. Falls back to a flat band
-    only when the series cannot be computed, and to zeros rather than nan, so
-    a plot degrades to "no noise band" instead of vanishing.
+    additive+proportional one has no single value. None when the sigma has no
+    value in this condition, as for a held-out condition whose rows name a
+    sigma that was never estimated: the caller shows or scores the band
+    without observation noise and says so. No other condition's sigma is
+    used in its place.
     """
     times = np.asarray(times, dtype=float)
     try:
-        return z * np.asarray(
-            tables.sigma_series(str(obs_id), str(cond_id), times, values or {}),
-            dtype=float,
-        )
-    except Exception:
-        try:
-            flat = float(
-                resolve_sigmas(tables, values=values or {}).get(str(obs_id), 0.0)
-            )
-        except Exception:
-            flat = 0.0
-        if not np.isfinite(flat):
-            flat = 0.0
-        return z * flat * np.ones_like(times, dtype=float)
+        sigma = tables.sigma_series(str(obs_id), str(cond_id), times, values or {})
+    except SimError:
+        return None
+    return z * np.asarray(sigma, dtype=float)
 
 
 def per_condition_sigmas(
@@ -223,11 +215,32 @@ def preequilibration_map(*frames) -> tuple[dict[str, str], dict[str, list[str]]]
     return mapping, mixed
 
 
+class PlaceholderWithoutEntry(SimError):
+    """A sigma, scaling or offset placeholder has no entry in a condition."""
+
+
+def _distinct_entries(
+    table: pd.DataFrame | None,
+    obs_id: str,
+    column: str,
+    condition_id: str | None = None,
+) -> list[str]:
+    """The distinct `column` cells of one observable's rows in a measurement
+    table, in row order: of one condition's rows when `condition_id` is given."""
+    if table is None or column not in table.columns:
+        return []
+    rows = table[table["observableId"] == obs_id]
+    if condition_id is not None and "simulationConditionId" in rows.columns:
+        rows = rows[rows["simulationConditionId"].astype(str) == str(condition_id)]
+    return list(rows[column].dropna().astype(str).unique())
+
+
 class PetabTables:
     """The assembled problem as plain tables + the SBML it points at.
 
-    `holdout_measurements` is read only for which conditions pre-equilibrate,
-    so a held-out condition simulates the way the compiled problem would."""
+    `holdout_measurements` is read for which conditions pre-equilibrate, so a
+    held-out condition simulates the way the compiled problem would, and for
+    the sigma, scaling and offset its own rows name."""
 
     def __init__(
         self,
@@ -317,7 +330,6 @@ class PetabTables:
             measurements=inp.measurements,
             parameters=inp.parameters,
             sbml=inp.sbml,
-            # read only for which conditions pre-equilibrate
             holdout_measurements=inp.holdout,
         )
 
@@ -506,14 +518,22 @@ class PetabTables:
         param_override: dict[str, float] | None = None,
     ) -> dict[str, np.ndarray]:
         """Simulate one condition, evaluate every observable formula at the
-        requested times. Returns {observable_id: values}."""
+        requested times. Returns {observable_id: values}.
+
+        An observable whose scaling or offset has no value in this condition
+        is nan there: it is not measured in it, and no other condition's
+        value is used in its place."""
         ns = self._namespace(condition_id, times, param_override)
         out = {}
         for _, row in self.observables.iterrows():
             oid = str(row["observableId"])
+            try:
+                expression = self.observable_expression(oid, condition_id)
+            except PlaceholderWithoutEntry:
+                out[oid] = np.full(len(times), np.nan)
+                continue
             out[oid] = np.asarray(
-                eval_formula(self.observable_expression(oid, condition_id), ns),
-                dtype=float,
+                eval_formula(expression, ns), dtype=float
             ) * np.ones_like(times, dtype=float)
         return out
 
@@ -527,26 +547,41 @@ class PetabTables:
         condition_id: str | None = None,
     ) -> str:
         """Substitute PEtab's `<prefix><n>_<observableId>` placeholders with
-        whatever the measurement table's `column` names for that observable.
+        whatever the measurement rows' `column` names for that observable.
 
         One implementation for both placeholder families (`noiseParameter`
         from `noiseParameters`, `observableParameter` from
         `observableParameters`), which resolve by identical rules.
+
+        With `condition_id` the entry is the one of that condition's own
+        rows, in the training table or else in the held-out table: a
+        per-condition sigma or scale factor names a different parameter in
+        each condition. A condition without rows of the observable takes the
+        observable's entry only when every row carries the same one.
+        Otherwise there is none for it, and PlaceholderWithoutEntry says so.
         """
-        if column not in self.measurements.columns:
+        if not re.search(rf"\b{prefix}\d+_{re.escape(obs_id)}\b", expr):
             return expr
-        rows = self.measurements[self.measurements["observableId"] == obs_id]
-        if condition_id is not None and "simulationConditionId" in rows.columns:
-            # a per-condition sigma (or a per-condition scale factor) names
-            # a DIFFERENT parameter per condition; resolve for the rows
-            # of this condition, and fall back to any row when it has none
-            mine = rows[rows["simulationConditionId"].astype(str) == str(condition_id)]
-            if len(mine):
-                rows = mine
-        refs = rows[column].dropna().astype(str).unique()
-        if not len(refs):
+        training, heldout = self.measurements, self.holdout_measurements
+        entries = _distinct_entries(training, obs_id, column, condition_id)
+        if condition_id is not None and not entries:
+            entries = _distinct_entries(heldout, obs_id, column, condition_id)
+        if condition_id is not None and not entries:
+            in_any_condition = _distinct_entries(
+                training, obs_id, column
+            ) + _distinct_entries(heldout, obs_id, column)
+            entries = list(dict.fromkeys(in_any_condition))
+            if len(entries) > 1:
+                raise PlaceholderWithoutEntry(
+                    f"observable {obs_id!r} has no measurement rows in condition "
+                    f"{condition_id!r}, and its rows in other conditions name "
+                    f"{len(entries)} different {column} entries "
+                    f"({', '.join(entries[:3])}{', …' if len(entries) > 3 else ''}): "
+                    f"there is none for this condition"
+                )
+        if not entries:
             return expr
-        for k, v in enumerate(str(refs[0]).split(";"), start=1):
+        for k, v in enumerate(entries[0].split(";"), start=1):
             expr = re.sub(rf"\b{prefix}{k}_{re.escape(obs_id)}\b", v.strip(), expr)
         return expr
 
