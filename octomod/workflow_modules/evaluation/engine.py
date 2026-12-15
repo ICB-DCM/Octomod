@@ -515,6 +515,12 @@ def _steady_state_conditions(tables: PetabTables) -> set[str]:
     return out
 
 
+# the end of a held-out group's `band_source`: what was added to the parameter
+# band it is scored against
+WITH_NOISE = " + observation noise"
+WITHOUT_NOISE = " alone: this condition has no sigma"
+
+
 def _holdout_from_cr(
     core: dict, hold_df: pd.DataFrame, tables: PetabTables, summary: dict, spec
 ) -> None:
@@ -526,11 +532,10 @@ def _holdout_from_cr(
     bands = core["prediction_uncertainty"]["bands"]
     # a skeleton-only envelope is narrower than the region: the held-out score
     # names that, so a miss is read against the band it was scored on
-    source = (
-        "confidence-region envelope (95%, profile skeleton only: undersampled) "
-        "+ observation noise"
+    envelope = (
+        "confidence-region envelope (95%, profile skeleton only: undersampled)"
         if core["prediction_uncertainty"].get("skeleton_only")
-        else "confidence-region envelope (95%) + observation noise"
+        else "confidence-region envelope (95%)"
     )
     for g in core["holdout"]["groups"]:
         band = bands.get(g["label"])
@@ -542,7 +547,8 @@ def _holdout_from_cr(
         )
         times = grp["time"].to_numpy(dtype=float)
         meas = grp["measurement"].to_numpy(dtype=float)
-        sig = noise_band(tables, obs_id, cond_id, times, best, z)
+        noise = noise_band(tables, obs_id, cond_id, times, best, z)
+        sig = 0.0 if noise is None else noise
         lo = np.interp(times, band["time"], band["lo95"]) - sig
         hi = np.interp(times, band["time"], band["hi95"]) + sig
         rng = float(np.ptp(meas)) or 1.0
@@ -554,7 +560,7 @@ def _holdout_from_cr(
             )
             / rng
         )
-        g["band_source"] = source
+        g["band_source"] = envelope + (WITHOUT_NOISE if noise is None else WITH_NOISE)
 
 
 @timing.timed("compute", "noise_check")
@@ -2570,7 +2576,8 @@ def _holdout_eval(
             if ensemble
             else sim_best[None, :]
         )
-        sig = noise_band(tables, str(obs_id), str(cond_id), times, best, z)
+        noise = noise_band(tables, str(obs_id), str(cond_id), times, best, z)
+        sig = 0.0 if noise is None else noise
         lo, hi = band.min(axis=0) - sig, band.max(axis=0) + sig
         rng = float(np.ptp(meas)) or float(np.ptp(sim_best)) or 1.0
         rmse = float(np.sqrt(np.mean((meas - sim_best) ** 2)))
@@ -2584,6 +2591,8 @@ def _holdout_eval(
                     np.mean((meas >= lo - 1e-12) & (meas <= hi + 1e-12))
                 ),
                 "band_rel_width": float(np.mean(hi - lo) / rng),
+                "band_source": "ensemble min/max"
+                + (WITHOUT_NOISE if noise is None else WITH_NOISE),
             }
         )
     return {"available": True, "groups": groups}

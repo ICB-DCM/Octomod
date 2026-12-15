@@ -461,8 +461,12 @@ Three rules the surfaces must keep:
   (`{"<obs>@<cond>": {time, best, lo95, hi95, lo90, hi90}}`) — nested envelopes,
   widest lightest, `best` as the line. The held-out figure adds an outermost
   band of the 95% envelope ± 1.96·σ, because that is what coverage is scored
-  against (`holdout.groups[*].band_source`). Absent means the fallback:
-  ensemble min/max ± 1.96·σ. The method is captioned once, where bands first
+  against (`holdout.groups[*].band_source`). Without a confidence region it
+  is the ensemble min/max ± 1.96·σ. A condition that has no sigma, such as a
+  held-out one whose sigma was never estimated, is scored against the
+  parameter band alone: its `band_source` ends in "alone: this condition has
+  no sigma", the caption names it, and its panel in the fit grid is titled
+  `[no sigma]`. The method is captioned once, where bands first
   appear; an acceptance/undersampling `note` is shown in amber.
 - **Network**: SBGN-lite via graphviz `dot` — species as rounded blue boxes,
   each reaction a grey process node whose **label is its rate law** (a real

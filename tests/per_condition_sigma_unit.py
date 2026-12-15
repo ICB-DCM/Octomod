@@ -6,6 +6,8 @@ noiseParameters row by row, the way `per: condition` works for a scale factor.
   1. grammar: the contract declares it; `change_noise_model` takes `new_per`; `apply_patch` sets it;
   2. render: an estimated sigma per training condition, none for the held-out one, lint clean;
   3. readers: `sigma_series` resolves per condition, `resolve_sigmas` has no single number;
+     a condition is read from its own rows, the held-out one from the held-out table,
+     and one without rows is given no other condition's sigma or scaling;
   4. fit: a seeded multistart recovers the planted asymmetry; each arm is judged separately.
 
 A sigma that comes with the data, one number per row, on the same model:
@@ -38,6 +40,7 @@ from _record import rnd, temp_record  # noqa: E402
 from octomod.agents import ROLES  # noqa: E402
 from octomod.gates.petab_gates import (  # noqa: E402
     PetabTables,
+    noise_band,
     per_condition_sigmas,
     resolve_sigmas,
 )
@@ -48,8 +51,10 @@ from octomod.workflow_modules.assembly import assembly_edit, petab_io  # noqa: E
 from octomod.workflow_modules.assembly import engine as assembly_module  # noqa: E402
 from octomod.workflow_modules.estimation import problem as estimation  # noqa: E402
 from octomod.workflow_modules.evaluation.engine import (  # noqa: E402
+    _holdout_eval,
     structural_misfit_evidence,
 )
+from octomod.workflow_modules.model.simwrap import SimError  # noqa: E402
 
 SD_LOW, SD_MID = 0.05, 0.30  # the planted asymmetry between the two training arms
 K = 0.3
@@ -304,6 +309,107 @@ def test_render_readers_and_fit() -> None:
             "per_condition_sigmas gives both, keyed by condition",
             pc == {"obs_b": {"c_low": 0.07, "c_mid": 0.29}},
             str(pc),
+        )
+
+        # -- a condition is read from its own rows ----------------------------
+        # c_hold has no training rows; its held-out rows name its own sigma
+        with_heldout = PetabTables(
+            observables=obs,
+            conditions=tables.conditions,
+            measurements=meas,
+            parameters=par.reset_index(),
+            sbml=sbml,
+            holdout_measurements=hold,
+        )
+        check(
+            "a held-out condition names the sigma of its own rows",
+            with_heldout.noise_expression("obs_b", "c_hold") == "sigma_obs_b_c_hold",
+            with_heldout.noise_expression("obs_b", "c_hold"),
+        )
+        # that sigma was never estimated, so the held-out band carries no noise
+        heldout_noise = noise_band(with_heldout, "obs_b", "c_hold", [1.0, 2.0], values)
+        check(
+            "that sigma has no value, and no other condition's is used for the band",
+            heldout_noise is None,
+            str(heldout_noise),
+        )
+        heldout_score = _holdout_eval(with_heldout, hold, values, [], spec)["groups"][0]
+        check(
+            "the held-out score says that its band carries no noise",
+            heldout_score.get("band_source")
+            == "ensemble min/max alone: this condition has no sigma",
+            str(heldout_score.get("band_source")),
+        )
+        scaled_observable = obs.assign(
+            observableFormula="observableParameter1_obs_b * B"
+        )
+        scaling_per_condition = meas.assign(
+            observableParameters="scale_" + meas["simulationConditionId"].astype(str)
+        )
+        scaled_per_condition = PetabTables(
+            observables=scaled_observable,
+            conditions=tables.conditions,
+            measurements=scaling_per_condition,
+            parameters=par.reset_index(),
+            sbml=sbml,
+            holdout_measurements=hold.assign(observableParameters="scale_c_hold"),
+        )
+        check(
+            "and the scaling of its own rows",
+            scaled_per_condition.observable_expression("obs_b", "c_hold")
+            == "scale_c_hold * B",
+            scaled_per_condition.observable_expression("obs_b", "c_hold"),
+        )
+        times = np.array([1.0, 2.0])
+        scalings = {"scale_c_low": 2.0, "scale_c_mid": 3.0, "scale_c_hold": 5.0}
+        simulated = scaled_per_condition.simulate_observables(
+            "c_hold", times, {**scalings, "kcat": K}
+        )["obs_b"]
+        # c_hold sets u = 3. The simulation is read off 201 points, which is
+        # exact to far below 1e-3; another condition's scaling is off by 40%.
+        own_scaling = 5.0 * (1.0 - np.exp(-K * 3.0 * times))
+        check(
+            "so the held-out condition is simulated with its own scaling",
+            np.allclose(simulated, own_scaling, rtol=1e-3),
+            f"{simulated} vs {own_scaling}",
+        )
+        # without the held-out table c_hold has no rows at all, and the two
+        # training conditions name different sigmas: there is none to give it
+        try:
+            borrowed, refusal = tables.noise_expression("obs_b", "c_hold"), ""
+        except SimError as err:
+            borrowed, refusal = None, str(err)
+        check(
+            "a condition without rows is not given another condition's sigma",
+            borrowed is None and "c_hold" in refusal,
+            borrowed or refusal,
+        )
+        training_only = PetabTables(
+            observables=scaled_observable,
+            conditions=tables.conditions,
+            measurements=scaling_per_condition,
+            parameters=par.reset_index(),
+            sbml=sbml,
+        )
+        undefined = training_only.simulate_observables(
+            "c_hold", times, {**scalings, "kcat": K}
+        )["obs_b"]
+        check(
+            "and an observable without a scaling in a condition has no value there",
+            bool(np.all(np.isnan(undefined))),
+            str(undefined),
+        )
+        one_sigma = PetabTables(
+            observables=obs,
+            conditions=tables.conditions,
+            measurements=meas.assign(noiseParameters="sigma_obs_b"),
+            parameters=par.reset_index(),
+            sbml=sbml,
+        )
+        check(
+            "one sigma on every row is the observable's, in any condition",
+            one_sigma.noise_expression("obs_b", "c_hold") == "sigma_obs_b",
+            one_sigma.noise_expression("obs_b", "c_hold"),
         )
 
         # -- the fit: compile, recover the planted asymmetry -------------------
