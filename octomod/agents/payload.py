@@ -1102,7 +1102,7 @@ def largest_inputs(context: dict | None, limit: int = 3) -> str:
             n = len(
                 value.encode()
                 if isinstance(value, str)
-                else json.dumps(value, indent=2, default=str).encode()
+                else json.dumps(value, default=str).encode()
             )
         except (TypeError, ValueError):  # not serialisable: it is not the bytes
             n = 0

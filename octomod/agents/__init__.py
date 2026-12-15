@@ -1075,9 +1075,7 @@ def build_prompt(role: str, context: dict, spec, online: bool | None = None) -> 
         if isinstance(value, str):
             parts.append(value)
         else:
-            parts.append(
-                "```json\n" + json.dumps(value, indent=2, default=str) + "\n```"
-            )
+            parts.append("```json\n" + json.dumps(value, default=str) + "\n```")
     parts.append("\n\n# Output contract\n" + rs.contract)
     parts.append(
         "\nRespond with ONLY a single JSON object matching the contract. "

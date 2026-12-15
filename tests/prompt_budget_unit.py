@@ -101,7 +101,7 @@ class StubSpec:
 
 
 def nbytes(obj) -> int:
-    return len(json.dumps(obj, indent=2, default=str).encode())
+    return len(json.dumps(obj, default=str).encode())
 
 
 # ------------------------------------------------------------------ the view
@@ -461,6 +461,25 @@ def test_every_prompt_states_its_tools() -> None:
         "the statement is deterministic per role, so prompt_sha still identifies the ask",
         tools_statement("construction") == tools_statement("construction")
         and tools_statement("construction") != tools_statement("research"),
+    )
+
+
+def test_an_input_is_written_without_indentation() -> None:
+    """A structured input is one line of JSON, and the gate counts the same bytes."""
+    from octomod.agents import build_prompt
+
+    inputs = {"report_core": {"rows": [{"time": 1.0, "value": 2.0}]}}
+    prompt = build_prompt("construction", inputs, StubSpec(None))
+    block = prompt.split("## report_core\n```json\n", 1)[1].split("\n```", 1)[0]
+    check(
+        "a structured input is one line of JSON",
+        block == '{"rows": [{"time": 1.0, "value": 2.0}]}',
+        block,
+    )
+    check(
+        "the gate's breakdown counts the bytes the prompt holds",
+        f"report_core {len(block.encode()):,}B" in payload.largest_inputs(inputs),
+        payload.largest_inputs(inputs),
     )
 
 
@@ -1319,6 +1338,8 @@ def main() -> int:
     test_the_archived_over_cap_payload_now_fits()
     test_every_trim_is_ledgered_and_read_back_by_a_human_document()
     test_the_order_and_the_floors_are_one_declared_table()
+    test_every_prompt_states_its_tools()
+    test_an_input_is_written_without_indentation()
     test_the_gate_reports_where_the_bytes_are()
     test_the_cap_is_enforced_on_the_call_not_merely_computed()
     test_the_default_lives_in_one_place_with_one_value()
