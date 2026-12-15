@@ -2480,7 +2480,7 @@ def _merge_to_petab(
         # read-only view, and the assignment below would raise
         # "assignment destination is read-only"
         vals = meas_df["noiseParameters"].astype(object).to_numpy(copy=True)
-        vals[mask] = [f"{float(s):g}" for s in sig[mask]]
+        vals[mask] = [float(s) for s in sig[mask]]
         meas_df["noiseParameters"] = vals
     if any(obs_placeholders.values()):
         meas_df["observableParameters"] = [

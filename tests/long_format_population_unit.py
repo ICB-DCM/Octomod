@@ -251,21 +251,6 @@ def test_condition_overrides_resolve_parameter_ids():
     )
 
 
-def test_per_row_sigma_fill_pattern_is_writable():
-    """The sigma fill writes to a copy, since `.to_numpy()` can be a read-only view."""
-    meas = pd.DataFrame(
-        {"observableId": ["a", "b", "a"], "noiseParameters": [None, "sigma_b", None]}
-    )
-    long = pd.DataFrame({"sigma": [0.05, 0.02, 0.07]})
-    mask = meas["observableId"].astype(str).isin({"a"}).to_numpy()
-    sig = long["sigma"].to_numpy()
-    vals = meas["noiseParameters"].astype(object).to_numpy(copy=True)
-    vals[mask] = [f"{float(s):g}" for s in sig[mask]]
-    meas["noiseParameters"] = vals
-    assert meas["noiseParameters"].tolist() == ["0.05", "sigma_b", "0.07"]
-    print("  per-row sigma fill: writable copy, rows aligned")
-
-
 def _toy_tables(extra_estimated=()):
     """One reaction; each condition gives `k` its own copy, like a population factor."""
 
@@ -936,7 +921,6 @@ def main() -> int:
     test_a_cell_that_is_not_a_number_is_refused_by_name()
     test_override_value()
     test_condition_overrides_resolve_parameter_ids()
-    test_per_row_sigma_fill_pattern_is_writable()
     test_parameters_sane_counts_condition_overrides()
     test_a_sigma_written_into_the_noise_formula_is_not_screened()
     test_resolved_model_picks_the_model_that_did_the_work()

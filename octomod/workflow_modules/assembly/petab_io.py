@@ -150,6 +150,49 @@ def _read_table(path: Path) -> pd.DataFrame:
 # ------------------------------------------------------------ the library
 
 
+def _fixed_sigmas_as_numbers(
+    measurements: pd.DataFrame, observables: pd.DataFrame
+) -> pd.DataFrame:
+    """A copy of the measurement table in which a fixed sigma written as text
+    is a number.
+
+    AMICI takes a row's sigma from `noiseParameters` only when the entry is a
+    number. Text that holds a number is resolved once per condition, so the
+    rows of a condition would share one sigma. Only for an observable whose
+    noise formula is its placeholder alone (`noiseParameter1_<observableId>`):
+    there the entry is the sigma. With any other formula the entry is a
+    parameter of the formula, and AMICI would take a number as the sigma.
+    """
+    import math
+
+    table = measurements.copy()
+    if "noiseParameters" not in table.columns or "noiseFormula" not in observables:
+        return table
+    obs = observables if "observableId" in observables else observables.reset_index()
+    sigma_in_table = {
+        str(oid)
+        for oid, formula in zip(obs["observableId"], obs["noiseFormula"], strict=True)
+        if str(formula).strip() == f"noiseParameter1_{oid}"
+    }
+
+    def sigma_as_number(noise_entry, oid):
+        if not isinstance(noise_entry, str) or str(oid) not in sigma_in_table:
+            return noise_entry
+        try:
+            sigma = float(noise_entry)
+        except ValueError:
+            return noise_entry
+        return sigma if math.isfinite(sigma) else noise_entry
+
+    table["noiseParameters"] = [
+        sigma_as_number(noise_entry, oid)
+        for noise_entry, oid in zip(
+            table["noiseParameters"], table["observableId"], strict=True
+        )
+    ]
+    return table
+
+
 def load_problem(inp: PetabInput):
     """A `petab.v1.Problem` from the tables and the SBML, in memory.
 
@@ -165,7 +208,9 @@ def load_problem(inp: PetabInput):
         model=SbmlModel.from_string(inp.sbml),
         observable_df=petab.get_observable_df(inp.observables.copy()),
         condition_df=petab.get_condition_df(inp.conditions.copy()),
-        measurement_df=petab.get_measurement_df(inp.measurements.copy()),
+        measurement_df=petab.get_measurement_df(
+            _fixed_sigmas_as_numbers(inp.measurements, inp.observables)
+        ),
         parameter_df=petab.get_parameter_df(inp.parameters.copy()),
     )
 
