@@ -8,6 +8,11 @@ noiseParameters row by row, the way `per: condition` works for a scale factor.
   3. readers: `sigma_series` resolves per condition, `resolve_sigmas` has no single number;
   4. fit: a seeded multistart recovers the planted asymmetry; each arm is judged separately.
 
+A sigma that comes with the data, one number per row, on the same model:
+
+  5. written and read as a number, held by the simulator row by row, and the
+     objective equals the Gaussian likelihood written out by hand.
+
     uv run python tests/per_condition_sigma_unit.py
 """
 
@@ -15,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import math
+import numbers
 import sys
 from pathlib import Path
 
@@ -47,6 +53,13 @@ from octomod.workflow_modules.evaluation.engine import (  # noqa: E402
 
 SD_LOW, SD_MID = 0.05, 0.30  # the planted asymmetry between the two training arms
 K = 0.3
+PARAMETERS = [
+    {"id": "kcat", "lb": 1e-3, "ub": 10.0, "nominal_value": K, "estimate": True}
+]
+# The objective is compared with a closed form, so the only difference is the
+# integrator's error, which is orders below this. One sigma shared by the rows
+# of a condition moves the objective of the per-row case by more than 100.
+LIKELIHOOD_TOL = 1e-4
 
 
 def _sbml() -> str:
@@ -178,17 +191,7 @@ def test_render_readers_and_fit() -> None:
     spec = WorkflowSpec.load(REPO / "workflows" / "default.yaml")
     with temp_record() as root:
         ctx = _Ctx(root, spec)
-        (ctx.model / "parameters").put(
-            [
-                {
-                    "id": "kcat",
-                    "lb": 1e-3,
-                    "ub": 10.0,
-                    "nominal_value": 0.3,
-                    "estimate": True,
-                }
-            ],
-        )
+        (ctx.model / "parameters").put(PARAMETERS)
         sbml = _sbml()
         long_df = _long_df()
         petab_dir = ctx.work / "petab"  # the unit of work's `petab` group
@@ -361,12 +364,141 @@ def test_render_readers_and_fit() -> None:
             )
 
 
+def _is_number(cell) -> bool:
+    return isinstance(cell, numbers.Number) and not isinstance(cell, bool)
+
+
+def test_sigma_per_row_from_the_data() -> None:
+    """The data carry an error column: the sigma is fixed, one number per row.
+    The reference is independent of the engine: the model has a closed-form
+    solution and the Gaussian likelihood is written out by hand."""
+    spec = WorkflowSpec.load(REPO / "workflows" / "default.yaml")
+    with temp_record() as root:
+        ctx = _Ctx(root, spec)
+        (ctx.model / "parameters").put(PARAMETERS)
+        # every row its own sigma: a factor of 80 within a condition, and more
+        # than six significant digits
+        long_df = _long_df()
+        long_df["sigma"] = 0.0123456789 * 1.37 ** (np.arange(len(long_df)) % 15)
+        petab_dir = ctx.work / "petab"
+        assembly_module._merge_to_petab(ctx, ASSEMBLY, _sbml(), long_df, petab_dir)
+
+        # -- written -----------------------------------------------------------
+        meas = (petab_dir / "measurements").table()
+        hold = (petab_dir / "holdout_measurements").table()
+        par = (petab_dir / "parameters").table()
+        written = pd.concat([meas, hold], ignore_index=True)
+        cells = list(written["noiseParameters"])
+        check(
+            "every sigma cell of the fitted and the held-out table is a number",
+            all(_is_number(c) for c in cells),
+            f"types {sorted({type(c).__name__ for c in cells})}",
+        )
+        # the measured values are distinct, so a value names its data row
+        want = dict(zip(long_df["value"], long_df["sigma"], strict=True))
+        got = dict(zip(written["measurement"], cells, strict=True))
+        wrong = [v for v in want if v not in got or float(got[v]) != want[v]]
+        check(
+            "every row carries the sigma of its own data row, unrounded",
+            len(got) == len(want) and not wrong,
+            f"{len(wrong)} of {len(want)} rows differ",
+        )
+        check(
+            "the data's sigma adds no sigma parameter",
+            list(par["parameterId"]) == ["kcat"],
+            str(list(par["parameterId"])),
+        )
+
+        # -- read --------------------------------------------------------------
+        # a record can hold the column as text, and a table read from a file
+        # does whenever the column mixes numbers with parameter names
+        inp = petab_io.from_work(ctx.work, ctx.model)
+        as_text = inp.with_tables(
+            measurements=inp.measurements.assign(
+                noiseParameters=[
+                    repr(float(c)) for c in inp.measurements["noiseParameters"]
+                ]
+            )
+        )
+        loaded = list(petab_io.load_problem(as_text).measurement_df["noiseParameters"])
+        check(
+            "a sigma held as text is read as a number",
+            all(_is_number(c) for c in loaded)
+            and [float(c) for c in loaded] == [want[v] for v in meas["measurement"]],
+            f"types {sorted({type(c).__name__ for c in loaded})}",
+        )
+        text = list(as_text.measurements["noiseParameters"])
+        mixed = as_text.with_tables(
+            measurements=as_text.measurements.assign(
+                noiseParameters=["sigma_x", "0.1;0.2", *text[2:]]
+            )
+        )
+        kept = list(petab_io.load_problem(mixed).measurement_df["noiseParameters"])
+        check(
+            "a parameter name and a list of two stay text beside the numbers",
+            kept[:2] == ["sigma_x", "0.1;0.2"] and all(_is_number(c) for c in kept[2:]),
+            str(kept[:3]),
+        )
+        # with any other noise formula the cell is a parameter of the formula,
+        # not the sigma, and the simulator would take a number as the sigma
+        scaled = as_text.with_tables(
+            observables=as_text.observables.assign(
+                noiseFormula="noiseParameter1_obs_b * obs_b"
+            )
+        )
+        untouched = list(
+            petab_io.load_problem(scaled).measurement_df["noiseParameters"]
+        )
+        check(
+            "the cell stays as written when the noise formula is more than the placeholder",
+            untouched == text,
+            str(untouched[:2]),
+        )
+
+        # -- held by the simulator ---------------------------------------------
+        # built from the text form, the one that needs the reading above
+        prob, petab_problem, _ = estimation.build_problem(as_text, {}, spec)
+        held = {}
+        for edata in prob.objective.edatas:
+            y = np.asarray(edata.get_measurements(), float)
+            s = np.asarray(edata.get_noise_scales(), float)
+            held.update({float(a): float(b) for a, b in zip(y, s, strict=True)})
+        train_want = {float(v): want[v] for v in meas["measurement"]}
+        off = [v for v, s in train_want.items() if held.get(v) != s]
+        check(
+            "the simulator holds each fitted row's own sigma",
+            len(held) == len(train_want) and not off,
+            f"{len(off)} of {len(train_want)} rows differ",
+        )
+
+        # -- in the likelihood -------------------------------------------------
+        # the negative log-likelihood at kcat = K, each row with its own sigma
+        train = long_df[long_df["condition_label"] != "u=3"]
+        u_of = {c["maps_to_label"]: c["overrides"]["u"] for c in ASSEMBLY["conditions"]}
+        u = train["condition_label"].map(u_of).to_numpy(float)
+        mean = 1.0 - np.exp(-K * u * train["time"].to_numpy(float))
+        y = train["value"].to_numpy(float)
+        s = train["sigma"].to_numpy(float)
+        reference = float(
+            np.sum(0.5 * np.log(2 * np.pi * s**2) + 0.5 * ((y - mean) / s) ** 2)
+        )
+        x = np.asarray(petab_problem.x_nominal_free_scaled, float)
+        objective = float(prob.objective(x))
+        check(
+            "the objective equals the hand-written likelihood with each row's sigma",
+            abs(objective - reference) < LIKELIHOOD_TOL,
+            f"objective {objective:.6f}, reference {reference:.6f}",
+        )
+
+
 def main() -> int:
     test_grammar()
     test_render_readers_and_fit()
+    test_sigma_per_row_from_the_data()
     return finish(
         "\nPER-CONDITION SIGMA",
-        "\nper-condition sigma: declared, rendered, compiled, recovered",
+        "\nper-condition sigma: declared, rendered, compiled, recovered; "
+        "per-row sigma: written, read, held by the simulator, in the likelihood",
     )
 
 
