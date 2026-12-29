@@ -2019,7 +2019,9 @@ def _holdout_figure(r: Round, groups: list[dict]) -> str:
                     else None
                 )
                 lvls = cr_levels(cr)
-                sig = noise_band(tables, obs, cond, t, best, PREDICTIVE_Z)
+                noise = noise_band(tables, obs, cond, t, best, PREDICTIVE_Z)
+                # a condition without a sigma: the envelope alone
+                sig = 0.0 if noise is None else noise
                 if lvls:  # outermost: envelope + noise
                     lo = np.asarray(cr[f"lo{lvls[0]}"], dtype=float) - sig
                     hi = np.asarray(cr[f"hi{lvls[0]}"], dtype=float) + sig
@@ -2075,7 +2077,8 @@ def _holdout_figure(r: Round, groups: list[dict]) -> str:
                     except Exception:
                         continue
                 arr = np.array(stack) if stack else np.asarray(base)[None, :]
-                sig = noise_band(tables, obs, cond, grid, best, PREDICTIVE_Z)
+                noise = noise_band(tables, obs, cond, grid, best, PREDICTIVE_Z)
+                sig = 0.0 if noise is None else noise
                 lo, hi = arr.min(axis=0) - sig, arr.max(axis=0) + sig
                 on_grid = np.isfinite(grid)
                 ax.fill_between(
@@ -2121,13 +2124,23 @@ def _holdout_figure(r: Round, groups: list[dict]) -> str:
         fig.tight_layout()
         return fig
 
-    src = next((s for s in sources.values() if s), None)
+    labels_of: dict[str, list[str]] = {}
+    for label, source in sources.items():
+        if source:
+            labels_of.setdefault(source, []).append(label)
+    if len(labels_of) > 1:
+        # the groups differ, as when one condition has no sigma: name them
+        scored_against = "; ".join(
+            f"{source} ({', '.join(group)})" for source, group in labels_of.items()
+        )
+    else:
+        scored_against = next(iter(labels_of), None)
     caption = (
         "Held-out conditions only — the model predicting where it was "
         "not fitted. Open symbols are the held-out measurements. "
         + (
-            f"Coverage is scored against: {src}."
-            if src
+            f"Coverage is scored against: {scored_against}."
+            if scored_against
             else "Coverage is scored against the outermost band shown."
         )
         + (STEADY_STATE_NOTE if has_steady_state(hold_df) else "")

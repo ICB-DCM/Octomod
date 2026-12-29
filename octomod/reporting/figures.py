@@ -598,8 +598,10 @@ def fit_grid_figure(
             ]
             heldout = bool(g["heldout"].any()) if len(g) else False
             # the noise band per grid point, not one number added flat along
-            # the curve
-            sig = noise_band(tables, obs, cond, grid, best, PREDICTIVE_Z)
+            # the curve; none where the condition has no sigma, and the panel
+            # title says so
+            noise = noise_band(tables, obs, cond, grid, best, PREDICTIVE_Z)
+            sig = np.zeros(len(grid)) if noise is None else noise
             if cr and cr.get("time"):
                 draw_cr_envelopes(ax, cr, col, x_ss=x_ss, t_last=t_last)
                 ct = np.asarray(cr["time"], dtype=float)
@@ -686,7 +688,9 @@ def fit_grid_figure(
             if x_ss is not None:
                 mark_steady_state(ax, x_ss, t_last)
             ax.set_title(
-                f"{obs} · {cond}" + ("  [held out]" if heldout else ""),
+                f"{obs} · {cond}"
+                + ("  [held out]" if heldout else "")
+                + ("  [no sigma]" if noise is None else ""),
                 fontsize=7.5,
             )
             if k + ncol >= len(cells):
