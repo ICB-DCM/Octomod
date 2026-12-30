@@ -28,6 +28,11 @@ _LOGIN_VARIABLES = (
 # the CLI lets a model write.
 _PERSON_SETTINGS = ("CLAUDE_CODE_MAX_OUTPUT_TOKENS",)
 
+# The longest message, when the person set none: above every model's maximum,
+# which the CLI lowers to the model's own. Thinking counts toward it, so a
+# lower limit can be filled by thinking alone, and the CLI then fails the call.
+_WHOLE_MESSAGE = {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": "1000000"}
+
 
 def _clean_env() -> dict:
     """The environment without the caller's Claude-session variables.
@@ -258,7 +263,8 @@ def _run_cli(
             text=True,
             # no limit when unset: a run may be measuring how long the model needs
             timeout=timeout_s if timeout_s else None,
-            env=_clean_env(),
+            # the person's own settings come second, so they win
+            env={**_WHOLE_MESSAGE, **_clean_env()},
             # an isolated temporary directory, never anything of the run's:
             # the prompt and the reply are archived in the run record
             cwd=call_cwd,
