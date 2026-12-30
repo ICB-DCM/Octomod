@@ -52,11 +52,12 @@ agents:
   max_prompt_bytes: null
   # the reasoning effort every agent call runs at, passed
   # as `claude --effort`, on the agent_call row and the run page header.
-  # `xhigh` is the CLI's own default for Opus; `max` is chosen here for
-  # the application runs, a deliberate, hashed setting. A per-role key
-  # (e.g. `construction: max`) overrides the default for that role.
+  # `xhigh` is the CLI's own default for Opus and the most this file asks
+  # for: `max` thinks longer and costs more, and thinking counts toward the
+  # length of a message. A per-role key (e.g. `construction: high`)
+  # overrides the default for that role.
   effort:
-    default: max
+    default: xhigh
 
 retry:
   agent_json: 2        # malformed-JSON retries per call
