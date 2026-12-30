@@ -23,7 +23,12 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from octomod.agents import ONLINE_ROLES, ROLES, build_prompt  # noqa: E402
-from octomod.agents.llm_backend import _clean_env, _isolated_cwd, argv  # noqa: E402
+from octomod.agents.llm_backend import (  # noqa: E402
+    _clean_env,
+    _isolated_cwd,
+    argv,
+    read_stream,
+)
 from octomod.spec import WorkflowSpec  # noqa: E402
 
 HORIZON = 2025
@@ -102,13 +107,10 @@ def live(model: str) -> int:
         f"cwd: {cwd} (removed)",
         "",
     ]
-    try:
-        env = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        env = None
-    if env is None:
+    reply, env, _, _ = read_stream(proc.stdout)
+    if not env:
         lines += [
-            "NOT a JSON envelope. stdout:",
+            "NO summary line in the stream. stdout:",
             "```",
             proc.stdout[:3000],
             "```",
@@ -124,7 +126,6 @@ def live(model: str) -> int:
             f"tool-use record in the envelope: {tool_keys or 'NONE — the envelope does not say whether WebSearch ran'}",
             "",
         ]
-        reply = env.get("result", "")
         lines += ["reply:", "```", str(reply)[:6000], "```", ""]
         try:
             parsed = json.loads(reply) if isinstance(reply, str) else reply

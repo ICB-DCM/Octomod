@@ -40,7 +40,7 @@ def test_dry_run_prints_the_five_variants_and_spawns_nothing():
     for label, x in v.items():
         cmd = x["argv"]
         assert cmd[:2] == ["claude", "-p"], f"{label}: {cmd[:2]}"
-        assert "--output-format" in cmd and "json" in cmd, label
+        assert "--output-format" in cmd and "stream-json" in cmd, label
         assert d["prompt"] not in cmd, f"{label}: the prompt is a positional argument"
         assert (
             "--tools" in cmd and cmd[cmd.index("--tools") + 1] == ""

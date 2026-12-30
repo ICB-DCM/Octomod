@@ -11,13 +11,16 @@ repository would load its CLAUDE.md as context no prompt records.
   5. an offline role holds no tool at all: `--tools ""`, an allowlist;
   6. the cwd policy and effort land on the `agent_call` row and the run page;
   7. every argv: `--strict-mcp-config`, one `--tools`, the declared `--effort`;
-  8. the temp path names nothing: not the run, the case or the project.
+  8. the temp path names nothing: not the run, the case or the project;
+  9. a call may write a message as long as its model allows, unless the person
+     set their own limit.
 
     uv run python tests/call_cwd_unit.py
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -33,7 +36,11 @@ MARKERS = ("CLAUDE.md", ".claude", ".git")
 
 class _Proc:
     returncode = 0
-    stdout = '{"result": "{\\"ok\\": 1}", "model": "m"}'
+    stdout = (
+        '{"type": "assistant", "message": {"content": '
+        '[{"type": "text", "text": "{\\"ok\\": 1}"}]}}\n'
+        '{"type": "result", "result": "{\\"ok\\": 1}", "model": "m"}'
+    )
     stderr = ""
 
 
@@ -49,6 +56,7 @@ def _capture(
         seen["cwd"] = kw.get("cwd")
         seen["cmd"] = list(cmd)
         seen["stdin"] = kw.get("input")
+        seen["env"] = kw.get("env") or {}
         seen["existed"] = Path(kw["cwd"]).is_dir()
         if monkey_raises:
             raise monkey_raises
@@ -143,15 +151,25 @@ def test_the_policies_reach_the_ledger_row_and_the_run_page():
     from octomod.reporting import round_report as rr
     from octomod.spec import WorkflowSpec
 
+    reply = json.dumps({"conditions": []})
+
     class _Proc:
         returncode = 0
-        stdout = json.dumps(
-            {
-                "result": json.dumps({"conditions": []}),
-                "model": "m",
-                "total_cost_usd": 0.01,
-                "usage": {"input_tokens": 1},
-            }
+        stdout = "\n".join(
+            json.dumps(line)
+            for line in (
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": reply}]},
+                },
+                {
+                    "type": "result",
+                    "result": reply,
+                    "model": "m",
+                    "total_cost_usd": 0.01,
+                    "usage": {"input_tokens": 1},
+                },
+            )
         )
         stderr = ""
 
@@ -243,6 +261,25 @@ def test_the_allowlist_is_the_one_tool_mechanism_and_no_mcp_server_reaches_any_r
     )
 
 
+def test_a_call_may_write_as_long_as_its_model_allows():
+    """Thinking counts toward the CLI's limit for one message, so a call is given
+    at least the most a current model allows (128,000 tokens), unless the person
+    set their own."""
+    name = "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+    own = os.environ.pop(name, None)
+    try:
+        given = _capture()["env"].get(name)
+        os.environ[name] = "5000"
+        kept = _capture()["env"].get(name)
+    finally:
+        os.environ.pop(name, None)
+        if own is not None:
+            os.environ[name] = own
+    assert given is not None and int(given) >= 128_000, given
+    assert kept == "5000", kept
+    print("  length        the model's whole message by default; the person's own wins")
+
+
 if __name__ == "__main__":
     test_no_context_marker_stands_above_the_cwd()
     test_the_cwd_is_not_the_io_dir()
@@ -251,6 +288,7 @@ if __name__ == "__main__":
     test_an_offline_role_holds_no_tool_at_all()
     test_the_policies_reach_the_ledger_row_and_the_run_page()
     test_the_allowlist_is_the_one_tool_mechanism_and_no_mcp_server_reaches_any_role()
+    test_a_call_may_write_as_long_as_its_model_allows()
     print(
         "CALL CWD UNIT OK — a subagent stands outside the repository, in a "
         "directory that names nothing, holds no tool it was not granted, and "
