@@ -2,7 +2,8 @@
 
 A subprocess, not an SDK client: the provisioned venv takes no new dependencies,
 and a saved prompt plus this command line reproduces any call by hand. No session
-is carried between calls, so the context is exactly the prompt.
+is carried between calls, so the context is exactly the prompt; only a reply left
+open is continued in its own call's conversation (`run_llm`).
 """
 
 from __future__ import annotations
@@ -23,18 +24,24 @@ _LOGIN_VARIABLES = (
     "CLAUDE_CODE_USE_VERTEX",
 )
 
+# The person's own settings, which the agent calls keep: the longest message
+# the CLI lets a model write.
+_PERSON_SETTINGS = ("CLAUDE_CODE_MAX_OUTPUT_TOKENS",)
+
 
 def _clean_env() -> dict:
     """The environment without the caller's Claude-session variables.
 
     A pipeline started inside a Claude Code chat would otherwise confuse the child
     CLI (nested-session detection, host-app base URLs); the child uses its own
-    login. The variables a login may consist of (`_LOGIN_VARIABLES`) are kept.
+    login. The variables a login may consist of (`_LOGIN_VARIABLES`) and the
+    person's own settings (`_PERSON_SETTINGS`) are kept.
     """
     return {
         k: v
         for k, v in os.environ.items()
         if k in _LOGIN_VARIABLES
+        or k in _PERSON_SETTINGS
         or not (k.startswith("CLAUDE") or k == "ANTHROPIC_BASE_URL")
     }
 
@@ -89,6 +96,15 @@ _META_FIELDS = (
 )
 
 
+# What the engine sends when the CLI ended with the reply still open: the same
+# conversation is continued, so the model goes on from where it stopped.
+_CONTINUE_PROMPT = (
+    "Your reply was cut off by the output limit. Continue it exactly where it "
+    "stopped: write only the rest, starting with the next character, and "
+    "repeat nothing."
+)
+
+
 def _excerpt(text: str, limit: int = 200) -> str:
     """Whitespace-collapsed head of a reply, for error messages."""
     flat = " ".join(text.split())
@@ -118,7 +134,10 @@ def _isolated_cwd() -> str:
 
 
 def argv(
-    model: str, allowed_tools: tuple[str, ...] = (), effort: str | None = None
+    model: str,
+    allowed_tools: tuple[str, ...] = (),
+    effort: str | None = None,
+    resume: str | None = None,
 ) -> list[str]:
     """The exact CLI argv of every agent call; the live probes import it from here.
 
@@ -126,18 +145,25 @@ def argv(
     (a denylist cannot name a tool added later): "" for offline roles, the role's
     own set for the online one. `--strict-mcp-config` with no `--mcp-config` keeps
     every user-wide MCP server out. `effort` None leaves the CLI's default.
+    `resume` names the conversation of a reply left open (`run_llm`).
     """
     cmd = [
         "claude",
         "-p",
+        # one JSON line per message: a long reply can come in several, and the
+        # summary line at the end holds only the last (`read_stream`)
         "--output-format",
-        "json",
+        "stream-json",
+        # print mode writes the message lines only with it
+        "--verbose",
         "--model",
         model,
         "--strict-mcp-config",
     ]
     if effort:
         cmd += ["--effort", str(effort)]
+    if resume:
+        cmd += ["--resume", resume]
     if allowed_tools:
         # `--tools` chooses the set, `--allowedTools` grants the permission:
         # headless `-p` denies a selected tool that is not pre-allowed. One
@@ -157,18 +183,77 @@ def run_llm(
 ) -> tuple[str, dict]:
     """Run one agent call; return (reply_text, meta).
 
+    When the CLI ends with the reply's JSON object still open (it cut a long
+    reply and did not carry it on to the end), the same conversation is
+    continued, for as long as each continuation adds text; `meta["continued"]`
+    says how often. The time, turns and tokens of every part are added; the cost
+    is the conversation's (`_add_counts`).
+
     Raises AgentCallError when no reply was obtained and AgentKilled when the CLI
     was killed by a signal; either carries the partial output as `partial_stdout`
     and `partial_stderr` where there was one.
     """
-    # The prompt goes on stdin: `--tools` is variadic and would swallow a
-    # trailing positional prompt as a tool name.
-    cmd = argv(model, allowed_tools, effort)
+    # kept until the reply is closed: the CLI files a conversation by its folder
     call_cwd = _isolated_cwd()
+    try:
+        # The prompt goes on stdin: `--tools` is variadic and would swallow a
+        # trailing positional prompt as a tool name.
+        reply, summary, cli_version, note = _run_cli(
+            argv(model, allowed_tools, effort), prompt, model, timeout_s, call_cwd
+        )
+        notes = [note] if note else []
+        meta = {k: summary[k] for k in _META_FIELDS if k in summary}
+        continued = 0
+        while json_is_open(reply) and not summary.get("is_error"):
+            session = summary.get("session_id")
+            if not session:
+                notes.append("the reply is open, and the CLI named no conversation")
+                break
+            part, summary, _, note = _run_cli(
+                argv(model, allowed_tools, effort, resume=session),
+                _CONTINUE_PROMPT,
+                model,
+                timeout_s,
+                call_cwd,
+            )
+            notes += [n for n in (note, _add_counts(meta, summary)) if n]
+            if not part.strip():
+                notes.append("a continuation added no text: the reply stays open")
+                break
+            reply += part
+            continued += 1
+    finally:
+        shutil.rmtree(call_cwd, ignore_errors=True)
+    # the isolation is recorded because it is invisible in the artifacts otherwise
+    meta["call_cwd_policy"] = "isolated-tempdir"
+    meta["mcp_policy"] = "strict-no-config"
+    meta["effort"] = effort
+    meta["tools"] = ",".join(allowed_tools)
+    meta["cli_version"] = cli_version
+    meta["reply_note"] = "; ".join(notes) or None
+    meta["continued"] = continued
+    if summary.get("is_error"):
+        # The CLI can exit 0 and still have failed (max turns, execution error);
+        # 'result' is then its error text, which no amount of re-asking fixes.
+        raise AgentCallError(
+            f"`claude -p` reported {summary.get('subtype', 'an error')} "
+            f"(model {model}): {_excerpt(str(summary.get('result', '')))}"
+        )
+    return reply, meta
+
+
+def _run_cli(
+    cmd: list[str], stdin: str, model: str, timeout_s: int, call_cwd: str
+) -> tuple[str, dict, str | None, str | None]:
+    """One CLI process of an agent call: what `read_stream` reads from its output.
+
+    Raises AgentCallError when it timed out, was not found or exited non-zero,
+    and AgentKilled when a signal killed it.
+    """
     try:
         proc = subprocess.run(
             cmd,
-            input=prompt,
+            input=stdin,
             capture_output=True,
             text=True,
             # no limit when unset: a run may be measuring how long the model needs
@@ -196,8 +281,6 @@ def run_llm(
         raise AgentCallError(
             "`claude` CLI not found on PATH; the 'llm' backend requires it"
         ) from e
-    finally:
-        shutil.rmtree(call_cwd, ignore_errors=True)
     killed_by = (
         -proc.returncode
         if proc.returncode < 0
@@ -221,47 +304,126 @@ def run_llm(
         err.partial_stdout = proc.stdout or ""
         err.partial_stderr = proc.stderr or ""
         raise err
+    reply, summary, cli_version, note = read_stream(proc.stdout)
     if proc.returncode != 0:
-        # the CLI's reason usually rides the stdout envelope, not stderr
+        # the CLI's reason usually rides its summary line, not stderr
         reason = proc.stderr.strip()[-300:]
-        try:
-            env = json.loads(proc.stdout)
+        if summary:
             reason = (
-                f"{env.get('subtype', 'error')}: "
-                f"{_excerpt(str(env.get('result', '')))}"
-            ) or reason
-        except Exception:
-            if proc.stdout.strip():
-                reason = (reason + " | stdout: " + _excerpt(proc.stdout.strip())).strip(
-                    " |"
-                )
+                f"{summary.get('subtype', 'error')}: "
+                f"{_excerpt(str(summary.get('result', '')))}"
+            )
+        elif proc.stdout.strip():
+            reason = (reason + " | stdout: " + _excerpt(proc.stdout.strip())).strip(
+                " |"
+            )
         raise AgentCallError(
             f"`claude -p` exited {proc.returncode} (model {model}): "
             f"{reason or '(no output — likely a transient API/network failure)'}"
         )
-    try:
-        envelope = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        # Not the JSON envelope (older CLI, or a plain-text error page):
-        # treat stdout as the reply and let extract_json judge it.
-        return proc.stdout, {}
-    if not isinstance(envelope, dict):
-        return proc.stdout, {}
-    meta = {k: envelope[k] for k in _META_FIELDS if k in envelope}
-    # the isolation is recorded because it is invisible in the artifacts otherwise
-    meta["call_cwd_policy"] = "isolated-tempdir"
-    meta["mcp_policy"] = "strict-no-config"
-    meta["effort"] = effort
-    meta["tools"] = ",".join(allowed_tools)
-    if envelope.get("is_error"):
-        # The CLI can exit 0 and still have failed (max turns, execution error);
-        # 'result' is then its error text, which no amount of re-asking fixes.
-        raise AgentCallError(
-            f"`claude -p` reported {envelope.get('subtype', 'an error')} "
-            f"(model {model}): {_excerpt(str(envelope.get('result', '')))}"
+    return reply, summary, cli_version, note
+
+
+def _add_counts(meta: dict, summary: dict) -> str | None:
+    """Add a continuation's time, turns and tokens to the call's, and take its
+    cost: the CLI reports the cost of a continued conversation as its running
+    total (seen with CLI 2.1.341; `tests/live_reply_check.py` checks it).
+
+    A count that one of the two lacks is unknown for the whole call. Returns a
+    note when the running total went down, and the cost is then unknown.
+    """
+    for key in ("duration_ms", "duration_api_ms", "num_turns"):
+        so_far, more = meta.get(key), summary.get(key)
+        if isinstance(so_far, (int, float)) and isinstance(more, (int, float)):
+            meta[key] = so_far + more
+        elif key in meta or key in summary:
+            meta[key] = None
+    note = None
+    so_far, total = meta.get("total_cost_usd"), summary.get("total_cost_usd")
+    if isinstance(so_far, (int, float)) and isinstance(total, (int, float)):
+        if total < so_far:
+            note = "the CLI's running cost went down on a continuation: cost unknown"
+            total = None
+    if "total_cost_usd" in meta or "total_cost_usd" in summary:
+        meta["total_cost_usd"] = total
+    usage, more = meta.get("usage"), summary.get("usage")
+    if isinstance(usage, dict) and isinstance(more, dict):
+        meta["usage"] = {
+            k: v + more[k] if isinstance(v, int) and isinstance(more.get(k), int) else v
+            for k, v in usage.items()
+        }
+    elif "usage" in meta or "usage" in summary:
+        meta["usage"] = None
+    return note
+
+
+def read_stream(stdout: str) -> tuple[str, dict, str | None, str | None]:
+    """(reply, summary, CLI version, note) from one call's `stream-json` output.
+
+    The CLI writes one JSON object per line: a start line, one line per
+    message, and a summary line last (`type: result`: the cost, and the text of
+    the last message only). A long reply can come in several messages, so the
+    reply is joined from the assistant text after the last tool result; what
+    an agent writes before a web search is not its answer. Lines of any other
+    kind are skipped, so a new kind does not break the reader.
+
+    The summary is `{}` when the CLI wrote none; the reply is still used, and
+    its cost is then unknown. The note says what did not add up, None when
+    everything did.
+    """
+    events = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    if not events:
+        # not a stream at all (a plain-text error page): kept as the reply, so
+        # the contract check quotes what the CLI printed
+        return stdout, {}, None, "the CLI's output holds no JSON line"
+    summaries = [e for e in events if e.get("type") == "result"]
+    summary = summaries[-1] if summaries else {}
+    start = next((e for e in events if e.get("subtype") == "init"), {})
+    texts: list[str] = []
+    for event in events:
+        message = event.get("message")
+        blocks = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(blocks, list):
+            continue
+        blocks = [block for block in blocks if isinstance(block, dict)]
+        if event.get("type") == "user" and any(
+            block.get("type") == "tool_result" for block in blocks
+        ):
+            texts = []
+        elif event.get("type") == "assistant":
+            texts += [
+                block["text"]
+                for block in blocks
+                if block.get("type") == "text" and isinstance(block.get("text"), str)
+            ]
+    # nothing between the parts: a message the CLI continued goes on mid-word
+    reply = "".join(texts)
+    last = summary.get("result")
+    note = None
+    if not summary:
+        note = (
+            "the CLI wrote no summary line: the reply is read from its "
+            "messages, and the cost is unknown"
         )
-    reply = envelope.get("result")
-    return (reply if isinstance(reply, str) else proc.stdout), meta
+    elif isinstance(last, str) and not reply:
+        # no message text could be read: the summary's text is the reply,
+        # as it was before the stream was read
+        reply = last
+        note = "no message text read from the stream: the summary's text is the reply"
+    elif isinstance(last, str) and not reply.rstrip().endswith(last.strip()):
+        note = (
+            "the messages and the CLI's summary end differently; the messages "
+            f"are the reply. Messages end: {_excerpt(reply[-200:])} Summary "
+            f"ends: {_excerpt(last[-200:])}"
+        )
+    return reply, summary, start.get("claude_code_version"), note
 
 
 def extract_json(text: str) -> dict:
@@ -274,6 +436,29 @@ def extract_json(text: str) -> dict:
     start = text.find("{")
     if start < 0:
         raise AgentCallError(f"reply contains no JSON object: {_excerpt(text)}")
+    end = _object_end(text, start)
+    if end is None:
+        raise AgentCallError(
+            f"reply has an unterminated JSON object (likely truncated): "
+            f"{_excerpt(text[start:])}"
+        )
+    candidate = text[start : end + 1]
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError as e:
+        raise AgentCallError(
+            f"reply is not valid JSON ({e}): {_excerpt(candidate)}"
+        ) from e
+
+
+def json_is_open(text: str) -> bool:
+    """Whether a reply opens a JSON object that never closes: cut, not finished."""
+    start = text.find("{")
+    return start >= 0 and _object_end(text, start) is None
+
+
+def _object_end(text: str, start: int) -> int | None:
+    """Where the JSON object that opens at `start` closes; None when it does not."""
     depth = 0
     in_string = False
     escaped = False
@@ -294,14 +479,5 @@ def extract_json(text: str) -> dict:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                candidate = text[start : i + 1]
-                try:
-                    return json.loads(candidate)
-                except json.JSONDecodeError as e:
-                    raise AgentCallError(
-                        f"reply is not valid JSON ({e}): {_excerpt(candidate)}"
-                    ) from e
-    raise AgentCallError(
-        f"reply has an unterminated JSON object (likely truncated): "
-        f"{_excerpt(text[start:])}"
-    )
+                return i
+    return None

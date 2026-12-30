@@ -22,7 +22,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from octomod.agents.llm_backend import _clean_env, _isolated_cwd, argv  # noqa: E402
+from octomod.agents.llm_backend import (  # noqa: E402
+    _clean_env,
+    _isolated_cwd,
+    argv,
+    read_stream,
+)
 from octomod.spec import WorkflowSpec  # noqa: E402
 
 SERVER = REPO / "tools" / "probe_mcp_server.py"
@@ -143,12 +148,7 @@ def live(model: str) -> int:
                 os.rmdir(cwd)
             except OSError:
                 pass
-        reply = out
-        try:
-            env_json = json.loads(out)
-            reply = str(env_json.get("result", out))
-        except (json.JSONDecodeError, AttributeError):
-            pass
+        reply = read_stream(out)[0]
         marker = "probe_marker" in reply
         lines += [
             f"## {v['label']} — {v['what']}",

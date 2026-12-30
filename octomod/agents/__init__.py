@@ -1556,6 +1556,11 @@ def call_agent(
         mcp_policy=meta.get("mcp_policy"),
         # the declared effort the call ran at (None on the stub backend)
         effort=meta.get("effort"),
+        # the CLI version, what did not add up when its output was read, and
+        # how often a reply left open was continued
+        cli_version=meta.get("cli_version"),
+        reply_note=meta.get("reply_note"),
+        continued=meta.get("continued"),
         # the grant of a role whose calls choose it, so the row says whether
         # this one could reach the web
         **({"online": bool(tools)} if role in PER_CALL_GRANT else {}),

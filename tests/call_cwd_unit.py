@@ -33,7 +33,11 @@ MARKERS = ("CLAUDE.md", ".claude", ".git")
 
 class _Proc:
     returncode = 0
-    stdout = '{"result": "{\\"ok\\": 1}", "model": "m"}'
+    stdout = (
+        '{"type": "assistant", "message": {"content": '
+        '[{"type": "text", "text": "{\\"ok\\": 1}"}]}}\n'
+        '{"type": "result", "result": "{\\"ok\\": 1}", "model": "m"}'
+    )
     stderr = ""
 
 
@@ -143,15 +147,25 @@ def test_the_policies_reach_the_ledger_row_and_the_run_page():
     from octomod.reporting import round_report as rr
     from octomod.spec import WorkflowSpec
 
+    reply = json.dumps({"conditions": []})
+
     class _Proc:
         returncode = 0
-        stdout = json.dumps(
-            {
-                "result": json.dumps({"conditions": []}),
-                "model": "m",
-                "total_cost_usd": 0.01,
-                "usage": {"input_tokens": 1},
-            }
+        stdout = "\n".join(
+            json.dumps(line)
+            for line in (
+                {
+                    "type": "assistant",
+                    "message": {"content": [{"type": "text", "text": reply}]},
+                },
+                {
+                    "type": "result",
+                    "result": reply,
+                    "model": "m",
+                    "total_cost_usd": 0.01,
+                    "usage": {"input_tokens": 1},
+                },
+            )
         )
         stderr = ""
 

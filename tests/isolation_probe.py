@@ -13,7 +13,6 @@ Not in the battery: it spends subscription usage. It imports the engine's own
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import subprocess
 import sys
@@ -22,7 +21,12 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from octomod.agents.llm_backend import _clean_env, _isolated_cwd, argv  # noqa: E402
+from octomod.agents.llm_backend import (  # noqa: E402
+    _clean_env,
+    _isolated_cwd,
+    argv,
+    read_stream,
+)
 from octomod.spec import WorkflowSpec  # noqa: E402
 
 MODEL = "haiku"
@@ -79,11 +83,7 @@ def ask(question: str, cwd: str) -> tuple[str, list[str]]:
         raise SystemExit(
             f"`claude -p` exited {proc.returncode}: {proc.stderr.strip()[-400:]}"
         )
-    try:
-        env = json.loads(proc.stdout)
-        reply = str(env.get("result", ""))
-    except json.JSONDecodeError:
-        reply = proc.stdout
+    reply = read_stream(proc.stdout)[0]
     return reply.strip(), cmd
 
 
